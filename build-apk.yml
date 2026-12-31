@@ -1,0 +1,268 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-apk.yml']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/example/offlinepdf
+          cat > settings.gradle <<'END_OF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END_OF_FILE
+          cat > app/build.gradle <<'END_OF_FILE'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.example.offlinepdf'
+              compileSdk 35
+              defaultConfig { applicationId 'com.example.offlinepdf'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          END_OF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Offline PDF Tools" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END_OF_FILE
+          cat > app/src/main/assets/index.html <<'END_OF_FILE'
+          <!DOCTYPE html>
+          <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Offline PDF Tools</title>
+          <style>
+          body{font-family:sans-serif;margin:0;padding:16px;background:#f4f4f6;color:#222}
+          h1{font-size:22px}label{display:block;margin:14px 0 6px;font-weight:bold}
+          select,input,button{width:100%;box-sizing:border-box;font-size:16px;padding:12px;border-radius:8px;border:1px solid #bbb;background:#fff;color:#222}
+          button{margin-top:12px}#go{background:#1f5fbf;color:#fff;border:0}
+          #msg{margin-top:14px;white-space:pre-wrap}ol{padding-left:22px;word-break:break-all}
+          </style></head><body>
+          <h1>Offline PDF Tools</h1>
+          <label for="tool">Tool</label>
+          <select id="tool">
+          <option value="merge">Merge PDFs</option>
+          <option value="extract">Extract / reorder pages</option>
+          <option value="remove">Remove pages</option>
+          <option value="rotate">Rotate pages</option>
+          <option value="images">Images to PDF</option>
+          <option value="watermark">Add watermark</option>
+          <option value="numbers">Add page numbers</option>
+          </select>
+          <label for="files">Files</label>
+          <input type="file" id="files">
+          <ol id="list"></ol>
+          <button id="clear">Clear files</button>
+          <div id="opt"><label for="val" id="optlabel"></label><input id="val"></div>
+          <button id="go">Create PDF</button>
+          <div id="msg"></div>
+          <script src="pdf-lib.min.js"></script>
+          <script>
+          const {PDFDocument, StandardFonts, degrees, rgb} = PDFLib;
+          const $ = id => document.getElementById(id);
+          let picked = [];
+          const hints = {extract:'Pages, in the order you want (e.g. 3,1,5-7)', remove:'Pages to remove (e.g. 2,4-6)',
+            rotate:'Pages to turn 90° clockwise (blank = all)', watermark:'Watermark text (English letters)'};
+          const multi = () => ['merge','images'].includes($('tool').value);
+          function show(){ $('list').textContent=''; for(const f of picked){const li=document.createElement('li');li.textContent=f.name;$('list').appendChild(li);} }
+          function setup(){
+            const t=$('tool').value;
+            picked=[]; show(); $('msg').textContent=''; $('val').value='';
+            $('files').multiple=multi(); $('files').accept = t==='images' ? 'image/*' : 'application/pdf';
+            $('opt').style.display = hints[t] ? '' : 'none'; $('optlabel').textContent = hints[t]||'';
+          }
+          $('tool').onchange=setup;
+          $('clear').onclick=()=>{picked=[];show();};
+          $('files').onchange=e=>{ picked = multi() ? picked.concat([...e.target.files]) : [...e.target.files]; e.target.value=''; show(); };
+
+          function pages(text, n){
+            const out=[];
+            for(const part of text.split(',').map(s=>s.trim()).filter(Boolean)){
+              const m=part.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+              if(!m) throw new Error('Cannot read page range: '+part);
+              const a=+m[1], b=+(m[2]||m[1]);
+              if(a<1||b<1||a>n||b>n) throw new Error('This PDF has pages 1 to '+n);
+              for(let i=a;;i+=a<=b?1:-1){ out.push(i-1); if(i===b) break; }
+            }
+            return out;
+          }
+          const load = async f => PDFDocument.load(await f.arrayBuffer());
+          async function copy(out, src, idx){ (await out.copyPages(src, idx)).forEach(p=>out.addPage(p)); }
+
+          async function jpeg(file){
+            const bmp=await createImageBitmap(file);
+            const k=Math.min(1, 2500/Math.max(bmp.width,bmp.height));
+            const c=document.createElement('canvas'); c.width=Math.round(bmp.width*k); c.height=Math.round(bmp.height*k);
+            const x=c.getContext('2d'); x.fillStyle='#fff'; x.fillRect(0,0,c.width,c.height); x.drawImage(bmp,0,0,c.width,c.height);
+            return c.toDataURL('image/jpeg',0.9);
+          }
+          // Draws text using coordinates of the page as the reader sees it (handles rotated pages)
+          function place(page, fn, opts){
+            const box=page.getCropBox(), r=((page.getRotation().angle%360)+360)%360;
+            const W=r%180 ? box.height : box.width, H=r%180 ? box.width : box.height;
+            const {text,u,v,angle}=fn(W,H);
+            let x=u, y=v;
+            if(r===90){x=box.width-v; y=u;} else if(r===180){x=box.width-u; y=box.height-v;} else if(r===270){x=v; y=box.height-u;}
+            page.drawText(text,{...opts, x:box.x+x, y:box.y+y, rotate:degrees(angle+r)});
+          }
+          async function build(){
+            const t=$('tool').value, val=$('val').value.trim();
+            if(!picked.length) throw new Error('Choose a file first');
+            if(t==='merge'){
+              if(picked.length<2) throw new Error('Choose at least 2 PDFs');
+              const out=await PDFDocument.create();
+              for(const f of picked){ const s=await load(f); await copy(out,s,s.getPageIndices()); }
+              return out;
+            }
+            if(t==='images'){
+              const out=await PDFDocument.create();
+              for(const f of picked){ const img=await out.embedJpg(await jpeg(f));
+                const k=Math.min(1, 842/Math.max(img.width,img.height)), w=img.width*k, h=img.height*k;
+                out.addPage([w,h]).drawImage(img,{x:0,y:0,width:w,height:h}); }
+              return out;
+            }
+            const src=await load(picked[0]), n=src.getPageCount();
+            if(t==='extract'||t==='remove'){
+              const chosen=pages(val,n);
+              if(!chosen.length) throw new Error('Enter page numbers');
+              const idx = t==='extract' ? chosen : src.getPageIndices().filter(i=>!chosen.includes(i));
+              if(!idx.length) throw new Error('That would remove every page');
+              const out=await PDFDocument.create(); await copy(out,src,idx); return out;
+            }
+            if(t==='rotate'){
+              for(const i of (val ? new Set(pages(val,n)) : src.getPageIndices())){ const p=src.getPage(i); p.setRotation(degrees((p.getRotation().angle+90)%360)); }
+              return src;
+            }
+            const font=await src.embedFont(StandardFonts.Helvetica);
+            if(t==='watermark'&&!val) throw new Error('Enter the watermark text');
+            src.getPages().forEach((p,i)=>{
+              if(t==='numbers') place(p,(W,H)=>{const text=String(i+1); return {text, u:(W-font.widthOfTextAtSize(text,12))/2, v:24, angle:0};}, {font,size:12,color:rgb(0,0,0)});
+              else place(p,(W,H)=>{ const a=Math.atan2(H,W), size=Math.min(96, 0.7*Math.hypot(W,H)/font.widthOfTextAtSize(val,1)), w=font.widthOfTextAtSize(val,size);
+                return {text:val, u:W/2-Math.cos(a)*w/2+Math.sin(a)*size/3, v:H/2-Math.sin(a)*w/2-Math.cos(a)*size/3, angle:a*180/Math.PI};},
+                {font,size:Math.min(96,0.7*Math.hypot(p.getWidth(),p.getHeight())/font.widthOfTextAtSize(val,1)),color:rgb(0.5,0.5,0.5),opacity:0.35});
+            });
+            return src;
+          }
+          $('go').onclick=async()=>{
+            $('go').disabled=true; $('msg').textContent='Working…';
+            try{
+              const out=await build(), name=$('tool').value+'-'+Date.now()+'.pdf';
+              if(window.Android){
+                const uri=await out.saveAsBase64({dataUri:false});
+                const err=Android.save(name,uri);
+                $('msg').textContent = err ? 'Could not save: '+err : 'Saved to Downloads: '+name;
+              } else {
+                const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([await out.save()],{type:'application/pdf'}));
+                a.download=name; a.click(); $('msg').textContent='Saved: '+name;
+              }
+            }catch(e){ $('msg').textContent = /encrypted/i.test(e.message) ? 'This PDF is password-protected. Unlock it first.' : 'Error: '+e.message; }
+            $('go').disabled=false;
+          };
+          setup();
+          </script></body></html>
+          END_OF_FILE
+          cat > app/src/main/java/com/example/offlinepdf/MainActivity.java <<'END_OF_FILE'
+          package com.example.offlinepdf;
+
+          import android.app.Activity;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebView;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private ValueCallback<Uri[]> pending;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  WebView web = new WebView(this);
+                  web.setFitsSystemWindows(true);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.addJavascriptInterface(this, "Android");
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                          if (pending != null) pending.onReceiveValue(null);
+                          pending = callback;
+                          Intent intent = params.createIntent();
+                          intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                          try {
+                              startActivityForResult(intent, 1);
+                          } catch (Exception e) {
+                              pending = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (request != 1 || pending == null) return;
+                  Uri[] uris = null;
+                  if (result == RESULT_OK && data != null) {
+                      if (data.getClipData() != null) {
+                          uris = new Uri[data.getClipData().getItemCount()];
+                          for (int i = 0; i < uris.length; i++) uris[i] = data.getClipData().getItemAt(i).getUri();
+                      } else if (data.getData() != null) {
+                          uris = new Uri[] { data.getData() };
+                      }
+                  }
+                  pending.onReceiveValue(uris);
+                  pending = null;
+              }
+
+              @JavascriptInterface
+              public String save(String name, String base64) {
+                  try {
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                      values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
+                      ContentResolver resolver = getContentResolver();
+                      Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                      try (OutputStream out = resolver.openOutputStream(uri)) {
+                          out.write(Base64.decode(base64, Base64.DEFAULT));
+                      }
+                      return "";
+                  } catch (Exception e) {
+                      return String.valueOf(e.getMessage());
+                  }
+              }
+          }
+          END_OF_FILE
+          npm install --no-save pdf-lib@1.17.1
+          cp node_modules/pdf-lib/dist/pdf-lib.min.js app/src/main/assets/
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OfflinePDFTools-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
